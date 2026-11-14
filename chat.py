@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import indicators as ind
+import stocks
 
 MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
 MAX_HISTORY = 20
@@ -22,7 +23,7 @@ MAX_TOKENS = 4096
 
 SYSTEM_PROMPT = """You are a markets analyst embedded in a sector-rotation screener used by an active options and equity trader.
 
-You are given the screener's current data: a rotation table (returns, relative strength vs the benchmark, composite rank, RRG-style quadrant, position vs 50d/200d SMA) and a daily price-action scan (Donchian channel position and breakouts, 200d SMA distance, ADX with +DI/-DI, ATR and volatility regime, a regime label and a -4..+4 trend score).
+You are given the screener's current data: a rotation table (returns, relative strength vs the benchmark, composite rank, RRG-style quadrant, position vs 50d/200d SMA) and a daily price-action scan (Donchian channel position and breakouts, 200d SMA distance, ADX with +DI/-DI, ATR and volatility regime, a regime label and a -4..+4 trend score, the 5/10/20/50/200 SMA trend, and the Ichimoku cloud position and signal).
 
 The data may also include a SECTOR DRILL-DOWN table: the top stocks inside one sector ETF, each with an RRG-style quadrant (vs the sector ETF or the benchmark, as stated), the 5/10/20/50/200 SMA state, Ichimoku cloud position and signal, Donchian, ADX and ATR. Use it for stock-level questions inside that sector.
 
@@ -89,6 +90,14 @@ def build_context(
             "ATR %", "ATR pctile", "Vol regime",
         ]
         pa = pa[[k for k in keep if k in pa.columns]].round(1)
+        for col, src in (("MA trend", "Trend"), ("MAs above", "MAs above"), ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku")):
+            vals = []
+            for t in pa.index:
+                try:
+                    vals.append(stocks.stock_snapshot(pa_frames[t]).get(src, "n/a"))
+                except Exception:
+                    vals.append("n/a")
+            pa[col] = vals
 
     bench_line = ", ".join(f"{p} {bench_ret[p]:+.1f}%" for p in ind.PERIODS)
     parts = [

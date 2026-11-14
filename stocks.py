@@ -250,3 +250,148 @@ def describe_stock(d: pd.DataFrame, row: pd.Series, ref_label: str) -> list:
         )
         lines.append(f"**Moving averages:** {str(row['Trend']).lower()}; price is {a}{b}.{tail}")
     return lines
+
+
+# ---------------------------------------------------------------------------
+# Written Donchian + SMA analysis (price-action tab)
+# ---------------------------------------------------------------------------
+def _slope_word(s: pd.Series, bars: int = 5) -> str:
+    s = s.dropna()
+    if len(s) <= bars:
+        return "n/a"
+    a, b = s.iloc[-1], s.iloc[-1 - bars]
+    return "rising" if a > b else "falling" if a < b else "flat"
+
+
+def _group_state(close: float, last: pd.Series, lengths) -> str:
+    vals = [close > last[f"sma_{n}"] for n in lengths if pd.notna(last.get(f"sma_{n}"))]
+    if not vals:
+        return "n/a"
+    return "above" if all(vals) else "below" if not any(vals) else "mixed"
+
+
+_READ_GUIDE = {
+    "Strong uptrend": "every SMA sits below price in bullish order; pullbacks to the 10/20 SMA or the channel midline are the usual reference zones while the 50 SMA holds.",
+    "Uptrend": "price is above the 200 SMA and most shorter SMAs; the 20/50 SMA and the channel midline are the nearest reference zones on a pullback.",
+    "Pullback in uptrend": "price has slipped under some short or medium SMAs but is still above the 200; the 50 SMA and the channel low are the next reference zones, and the structure only breaks on a close below the 200.",
+    "Deep pullback": "only the 200 SMA is still under price; a close below it would turn the structure bearish.",
+    "Recovering": "price has regained the short and medium SMAs but is still below the 200, which is the key overhead level.",
+    "Bounce in downtrend": "price is above some short SMAs but under the 200; rallies tend to stall at the 50/200 SMA unless they close above them.",
+    "Downtrend": "price is below most SMAs; rallies toward the 10/20 SMA or the channel midline are the usual resistance zones.",
+    "Strong downtrend": "every SMA sits above price in bearish order; rallies toward the 10/20 SMA or the channel midline are the usual resistance zones while the 50 SMA caps price.",
+}
+
+
+def describe_dc_sma(d: pd.DataFrame, donch_n: int = 20) -> list:
+    """Plain-English Donchian + SMA (5/10/20/50/200) read. `d` needs add_indicators() output plus with_smas()."""
+    last = d.iloc[-1]
+    c = float(last["Close"])
+    atr = last.get("atr")
+    atr_ok = atr is not None and pd.notna(atr) and atr > 0
+    lines: list = []
+
+    # 1. SMA ladder
+    parts = []
+    for n in MA_LENGTHS:
+        col = f"sma_{n}"
+        if col in d.columns and pd.notna(last[col]):
+            parts.append(f"{n}: {last[col]:,.2f} ({(c / last[col] - 1) * 100:+.1f}%, {_slope_word(d[col])})")
+    if parts:
+        lines.append(f"**SMA ladder:** close {c:,.2f} vs SMA " + " · ".join(parts) + ".")
+    else:
+        return ["**Donchian + SMA:** not enough history for the moving averages."]
+
+    # 2. horizons and the 50/200 cross
+    smas = {n: last.get(f"sma_{n}", np.nan) for n in MA_LENGTHS}
+    stack = stack_label(smas)
+    cross_txt = ""
+    if "sma_200" in d.columns and d["sma_200"].notna().sum() > 1:
+        sgn = np.sign((d["sma_50"] - d["sma_200"]).dropna())
+        cur = sgn.iloc[-1]
+        diff_pos = np.where(sgn.values != cur)[0]
+        if cur != 0 and diff_pos.size:
+            ago = int(len(sgn) - 1 - (diff_pos[-1] + 1))
+            cross_txt = (
+                f" A {'golden' if cur > 0 else 'death'} cross (50 {'over' if cur > 0 else 'under'} 200) happened {ago} bars ago."
+            )
+        elif cur != 0:
+            cross_txt = f" The 50 SMA has been {'above' if cur > 0 else 'below'} the 200 for the whole available history."
+    lines.append(
+        f"**SMA horizons:** short-term (5/10/20) price is {_group_state(c, last, (5, 10, 20))}; "
+        f"medium-term (50) {_group_state(c, last, (50,))}; long-term (200) {_group_state(c, last, (200,))}. "
+        f"Alignment: {stack.lower()}.{cross_txt}"
+    )
+
+    # 3. Donchian channel width and midline
+    width = (d["dc_upper"] - d["dc_lower"]) / d["Close"] * 100
+    w_now = width.iloc[-1]
+    med = width.iloc[-120:].median()
+    if pd.notna(w_now) and pd.notna(med) and med > 0:
+        ratio = w_now / med
+        wlabel = "narrow, a squeeze" if ratio < 0.75 else "wide, expanded" if ratio > 1.25 else "normal"
+        brk = (
+            f" Close is above the prior {donch_n}-day high (breakout)." if bool(last["brk_up"])
+            else f" Close is below the prior {donch_n}-day low (breakdown)." if bool(last["brk_dn"])
+            else ""
+        )
+        lines.append(
+            f"**Donchian({donch_n}) channel:** width is {w_now:.1f}% of price, {wlabel} vs its recent median ({med:.1f}%). "
+            f"Close is {'above' if c > last['dc_mid'] else 'below'} the midline {last['dc_mid']:,.2f}, "
+            f"at {last['dc_pos']:.0f}% of the range.{brk}"
+            + (" Squeezes often precede a larger move, but the direction is not implied." if ratio < 0.75 else "")
+        )
+
+    # 4. nearest levels and confluence
+    levels = {f"SMA {n}": v for n, v in smas.items() if pd.notna(v)}
+    levels.update({
+        f"Donchian high": last["dc_upper"], f"Donchian mid": last["dc_mid"], f"Donchian low": last["dc_lower"],
+    })
+    levels = {k: float(v) for k, v in levels.items() if pd.notna(v)}
+
+    def fmt(k: str, v: float) -> str:
+        dist = f"{(v / c - 1) * 100:+.1f}%"
+        if atr_ok:
+            dist += f", {abs(v - c) / atr:.1f} ATR"
+        return f"{k} {v:,.2f} ({dist})"
+
+    below = sorted(((k, v) for k, v in levels.items() if v < c), key=lambda kv: c - kv[1])[:3]
+    above = sorted(((k, v) for k, v in levels.items() if v > c), key=lambda kv: kv[1] - c)[:3]
+    lines.append(
+        "**Nearest levels:** support " + ("; ".join(fmt(k, v) for k, v in below) if below else "none (price is under every level)")
+        + ". Resistance " + ("; ".join(fmt(k, v) for k, v in above) if above else "none (price is above every level)") + "."
+    )
+    tol = 0.5 * float(atr) if atr_ok else 0.005 * c
+    ordered = sorted(levels.items(), key=lambda kv: kv[1])
+    clusters, cur_cl = [], [ordered[0]] if ordered else []
+    for item in ordered[1:]:
+        if item[1] - cur_cl[-1][1] <= tol:
+            cur_cl.append(item)
+        else:
+            clusters.append(cur_cl)
+            cur_cl = [item]
+    if cur_cl:
+        clusters.append(cur_cl)
+    near = [
+        cl for cl in clusters
+        if len(cl) >= 2 and abs((cl[0][1] + cl[-1][1]) / 2 - c) <= (4 * float(atr) if atr_ok else 0.08 * c)
+    ]
+    near.sort(key=lambda cl: abs((cl[0][1] + cl[-1][1]) / 2 - c))
+    for cl in near[:2]:
+        lo, hi = cl[0][1], cl[-1][1]
+        side = "support" if hi < c else "resistance" if lo > c else "around price"
+        lines.append(
+            f"**Confluence:** {' + '.join(k for k, _ in cl)} bunch together at {lo:,.2f}–{hi:,.2f} ({side}), "
+            "so that zone carries more weight than a single level."
+        )
+
+    # 5. combined read
+    if pd.notna(smas[200]):
+        count = sum(1 for n in MA_LENGTHS if pd.notna(smas[n]) and c > smas[n])
+        label = trend_label(count, c > smas[200], stack)
+        half = "upper" if last["dc_pos"] >= 50 else "lower"
+        lines.append(
+            f"**DC + SMA read:** {label}, with price in the {half} half of the Donchian channel; {_READ_GUIDE.get(label, '')}"
+        )
+    else:
+        lines.append("**DC + SMA read:** fewer than 200 bars, so the long-term SMA is unavailable and the read is limited to the shorter averages.")
+    return lines

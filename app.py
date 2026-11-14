@@ -548,6 +548,18 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
         return
     summary.insert(0, "Name", [names.get(t, t) for t in summary.index])
 
+    # moving-average trend (5/10/20/50/200) and Ichimoku columns
+    extras = {}
+    for t in summary.index:
+        try:
+            extras[t] = stocks.stock_snapshot(frames[t], donch_n, adx_n, atr_n, adx_min, adx_strong)
+        except Exception:
+            extras[t] = {}
+    ex = pd.DataFrame.from_dict(extras, orient="index")
+    for col, src in (("MA trend", "Trend"), ("MAs above", "MAs above"), ("Stack", "Stack"),
+                     ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku")):
+        summary[col] = ex[src] if src in ex.columns else "n/a"
+
     f1, f2 = st.columns(2)
     regimes = sorted(summary["Regime"].unique())
     reg_sel = f1.multiselect("Regime filter", regimes, default=regimes)
@@ -560,7 +572,8 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
         view = view[view["Breakout"] != "Inside"]
 
     cols = [
-        "Name", "Close", "Regime", "Score", "vs SMA %", "SMA ATRs", "SMA slope %",
+        "Name", "Close", "Regime", "Score", "MA trend", "MAs above", "Stack", "Cloud", "Ichimoku",
+        "vs SMA %", "SMA ATRs", "SMA slope %",
         "Breakout", "Donchian %", "Days since high", "Days since low",
         "ADX", "ADX Δ5", "+DI", "-DI", "Trend strength",
         "ATR %", "ATR pctile", "Vol regime", "ATR",
@@ -591,12 +604,16 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
 - **SMA ATRs** – distance of close from the SMA measured in ATR({atr_n}) units.
 - **Trend strength** – ADX buckets: < {adx_min:g} none, {adx_min:g}–{adx_strong:g} emerging, {adx_strong:g}–40 trending, 40+ very strong.
 - **ATR pctile / Vol regime** – today's ATR% ranked against the past year (< 20 compressed, > 80 expanded).
+- **MA trend / MAs above / Stack** – how many of the 5/10/20/50/200 SMAs the close is above (these lengths are fixed,
+  independent of the trend-SMA setting): 5/5 with 5 > 10 > 20 > 50 > 200 = *Strong uptrend* / bull stack.
+- **Cloud / Ichimoku** – close vs the Ichimoku cloud (classic 9/26/52) and an overall signal from price vs cloud,
+  Tenkan vs Kijun, Chikou vs price and the cloud colour ahead.
 """
         )
 
     st.subheader("Chart")
     sel = st.selectbox("Ticker", tickers, index=0, format_func=lambda t: f"{t} · {names.get(t, t)}")
-    d = ind.add_indicators(frames[sel], donch_n, sma_n, adx_n, atr_n, chand_mult)
+    d = stocks.with_smas(ind.add_indicators(frames[sel], donch_n, sma_n, adx_n, atr_n, chand_mult))
 
     last, prev = d.iloc[-1], d.iloc[-2]
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -609,10 +626,25 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
     for line in ind.describe_latest(d, donch_n, sma_n, adx_n, atr_n, adx_min, adx_strong, chand_mult):
         st.markdown("- " + line)
 
-    o1, o2 = st.columns(2)
-    show_brk = o1.checkbox("Mark Donchian breakouts", value=True)
-    show_chand = o2.checkbox("Show ATR chandelier stop", value=False)
-    show_fig(price_figure(d, sel, window, donch_n, sma_n, adx_min, adx_strong, chand_mult, show_brk, show_chand))
+    st.markdown("**Donchian + SMA analysis** (SMAs 5 / 10 / 20 / 50 / 200)")
+    for line in stocks.describe_dc_sma(d, donch_n):
+        st.markdown("- " + line)
+
+    st.markdown("**Ichimoku analysis** (classic 9 / 26 / 52 settings)")
+    for line in ichimoku.describe(ichimoku.read(frames[sel])):
+        st.markdown("- " + line)
+
+    o1, o2, o3, o4 = st.columns(4)
+    show_dc_sma = o1.checkbox("DC + SMA", value=True, key="pa_dcsma",
+                              help="Donchian channel plus the 5/10/20/50/200 SMAs")
+    show_ich = o2.checkbox("Ichimoku cloud", value=False, key="pa_ich",
+                           help="Cloud, Tenkan, Kijun and Chikou (cloud projected 26 bars ahead)")
+    show_brk = o3.checkbox("Mark Donchian breakouts", value=True, key="pa_brk")
+    show_chand = o4.checkbox("Show ATR chandelier stop", value=False, key="pa_chand")
+    show_fig(
+        price_figure(d, sel, window, donch_n, sma_n, adx_min, adx_strong, chand_mult, show_brk, show_chand,
+                     extra_smas=(5, 10, 20, 50), show_dc_sma=show_dc_sma, show_ichimoku=show_ich)
+    )
     st.caption("Descriptive analytics on daily adjusted prices, not trading advice.")
 
 
