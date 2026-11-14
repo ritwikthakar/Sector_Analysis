@@ -868,7 +868,26 @@ def render_drilldown(
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+def check_module_versions() -> None:
+    """Stop with a readable message if a helper module is older than app.py."""
+    required = {
+        "stocks.py": (stocks, ("describe_dc_sma", "stock_snapshot", "with_smas", "stock_table", "select_top")),
+        "ichimoku.py": (ichimoku, ("compute", "read", "describe")),
+        "indicators.py": (ind, ("add_indicators", "latest_snapshot", "rrg", "describe_latest")),
+        "chat.py": (chat, ("render_chat", "build_context")),
+    }
+    stale = [f for f, (mod, names_) in required.items() if any(not hasattr(mod, n) for n in names_)]
+    if stale:
+        st.error(
+            "Out-of-date file(s): " + ", ".join(stale) + ". app.py is newer than these. "
+            "Replace them with the latest versions (all of app.py, stocks.py, ichimoku.py, indicators.py and chat.py "
+            "must come from the same release), then reboot the app (Manage app → Reboot) so Python reloads them."
+        )
+        st.stop()
+
+
 def main() -> None:
+    check_module_versions()
     st.title("Sector Rotation Screener")
 
     st.sidebar.header("Universe")
