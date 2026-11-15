@@ -314,6 +314,7 @@ def price_figure(
     extra_smas: tuple = (),
     show_dc_sma: bool = True,
     show_ichimoku: bool = False,
+    ich_trades: pd.DataFrame | None = None,
 ) -> go.Figure:
     x = d.iloc[-window:]
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.58, 0.22, 0.20])
@@ -383,6 +384,52 @@ def price_figure(
             go.Scatter(x=w.index, y=w["chikou"], mode="lines", line=dict(width=1, dash="dot", color="#16a34a"), name="Chikou"),
             row=1, col=1,
         )
+    if ich_trades is not None and len(ich_trades):
+        tr = ich_trades[ich_trades["entry_date"] >= x.index[0]]
+        if len(tr):
+            for side, sym, col in (("Buy", "triangle-up", "#16a34a"), ("Sell", "triangle-down", "#dc2626")):
+                s = tr[tr["side"] == side]
+                if len(s):
+                    fig.add_trace(
+                        go.Scatter(
+                            x=s["entry_date"], y=s["entry"], mode="markers",
+                            marker=dict(symbol=sym, size=13, color=col, line=dict(width=1, color="white")),
+                            hovertext=[
+                                f"{side} {r.entry:,.2f} | stop {r.stop:,.2f} | target {r.target:,.2f} | {r.result} ({r.R:+.1f}R)"
+                                for r in s.itertuples()
+                            ],
+                            hoverinfo="text", name=f"Ichimoku {side.lower()} entry",
+                        ),
+                        row=1, col=1,
+                    )
+            last_x = d.index[-1]
+            sx, sy, tx, ty = [], [], [], []
+            for r in tr.itertuples():
+                x1 = r.exit_date if pd.notna(r.exit_date) else last_x
+                sx += [r.entry_date, x1, None]
+                sy += [r.stop, r.stop, None]
+                tx += [r.entry_date, x1, None]
+                ty += [r.target, r.target, None]
+            fig.add_trace(
+                go.Scatter(x=sx, y=sy, mode="lines", line=dict(width=1, dash="dash", color="#dc2626"), name="Trade stop", hoverinfo="skip"),
+                row=1, col=1,
+            )
+            fig.add_trace(
+                go.Scatter(x=tx, y=ty, mode="lines", line=dict(width=1, dash="dash", color="#16a34a"), name="Trade target", hoverinfo="skip"),
+                row=1, col=1,
+            )
+            closed = tr[tr["result"].isin(["Target", "Stopped"])]
+            if len(closed):
+                fig.add_trace(
+                    go.Scatter(
+                        x=closed["exit_date"],
+                        y=[r.target if r.result == "Target" else r.stop for r in closed.itertuples()],
+                        mode="markers",
+                        marker=dict(symbol="x", size=9, color=["#16a34a" if v == "Target" else "#dc2626" for v in closed["result"]]),
+                        hoverinfo="skip", name="Trade exit",
+                    ),
+                    row=1, col=1,
+                )
     if show_brk:
         up = x[x["brk_up"]]
         dn = x[x["brk_dn"]]
@@ -522,6 +569,49 @@ def render_rotation(close: pd.DataFrame, benchmark: str, valid: list, names: dic
 # ---------------------------------------------------------------------------
 # Tab 2: price action
 # ---------------------------------------------------------------------------
+def render_ichimoku_setup(df: pd.DataFrame, key: str, atr_n: int = 14):
+    """Entry / stop / profit-target section for the five-rule Ichimoku swing setup. Returns the analysis dict."""
+    st.markdown("**Ichimoku swing setup** (entry, stop and profit target, from the FXStreet video's five rules)")
+    c1, c2 = st.columns(2)
+    rr = float(c1.number_input("Reward : risk target", 1.0, 5.0, 2.0, step=0.5, key=f"{key}_rr"))
+    thick = float(c2.number_input(
+        "Minimum cloud thickness (× ATR)", 0.0, 5.0, 1.0, step=0.5, key=f"{key}_thick",
+        help="The video asks for 'thick cloud cover' but gives no number. Set 0 to switch the filter off.",
+    ))
+    an = ichimoku.analyze(df, rr, thick, atr_n)
+    for line in ichimoku.describe_setup(an):
+        st.markdown("- " + line)
+
+    if an is not None and len(an["trades"]):
+        with st.expander(f"Past setups on this chart ({len(an['trades'])})"):
+            t = an["trades"][["entry_date", "side", "entry", "stop", "target", "risk_pct", "exit_date", "result", "R", "bars"]].copy()
+            t["entry_date"] = pd.to_datetime(t["entry_date"]).dt.strftime("%Y-%m-%d")
+            t["exit_date"] = pd.to_datetime(t["exit_date"]).dt.strftime("%Y-%m-%d").fillna("open")
+            show_df(t.round({"entry": 2, "stop": 2, "target": 2, "risk_pct": 1, "R": 2}))
+            st.caption("R for an open trade is marked to the last close. Mechanical back-test: one trade at a time, no costs or slippage.")
+
+    with st.expander("Rules used, and what I assumed"):
+        st.markdown(
+            f"""
+**From the video (Ian Coleman, FXStreet, Part 1)**
+1. **Cloud filter:** a red cloud *and* a red cloud projected 26 candles ahead means sell trades only; green and green means buy trades only.
+2. **Lagging line:** below price 26 candles back confirms a sell, above confirms a buy.
+3. **Entry:** at Span A, on the close of the candle that touches the cloud and is rejected.
+4. **Stop:** on the other side of the trigger candle (above its high for a sell, below its low for a buy).
+5. **Target:** {rr:g}:1 reward to risk.
+He also wants thick cloud cover and calls a thin cloud "not a clean signal"; a clean signal means every filter lines up. Price inside the cloud is fair value, and a strong move away from the cloud is overextended. He suggests daily charts (nothing below 4-hour).
+
+**Where the video leaves room, I assumed**
+- *Thick cloud* means thickness of at least {thick:g} × ATR(14).
+- *Lagging line vs price 26 bars back* compares today's close with the close 26 bars ago.
+- *Touches and is rejected* means the candle's range reaches Span A, it closes back on the original side of Span A, the candle is red for a sell or green for a buy, and the previous close was on that side already. (Span A is the bottom edge of a red cloud and the top edge of a green one.)
+- *Entry* is the trigger candle's close; the *stop* is exactly the candle's high or low, with no buffer.
+- No trailing stop or partial exits: the video only gives the fixed target. The back-test assumes the stop is hit first if stop and target both trade within one bar.
+"""
+        )
+    return an
+
+
 def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) -> None:
     tickers = [t for t in valid + [benchmark] if t in frames]
     if not tickers:
@@ -557,7 +647,7 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
             extras[t] = {}
     ex = pd.DataFrame.from_dict(extras, orient="index")
     for col, src in (("MA trend", "Trend"), ("MAs above", "MAs above"), ("Stack", "Stack"),
-                     ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku")):
+                     ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku"), ("Ichi setup", "Ichi setup")):
         summary[col] = ex[src] if src in ex.columns else "n/a"
 
     f1, f2 = st.columns(2)
@@ -572,7 +662,7 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
         view = view[view["Breakout"] != "Inside"]
 
     cols = [
-        "Name", "Close", "Regime", "Score", "MA trend", "MAs above", "Stack", "Cloud", "Ichimoku",
+        "Name", "Close", "Regime", "Score", "MA trend", "MAs above", "Stack", "Cloud", "Ichimoku", "Ichi setup",
         "vs SMA %", "SMA ATRs", "SMA slope %",
         "Breakout", "Donchian %", "Days since high", "Days since low",
         "ADX", "ADX Δ5", "+DI", "-DI", "Trend strength",
@@ -608,6 +698,9 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
   independent of the trend-SMA setting): 5/5 with 5 > 10 > 20 > 50 > 200 = *Strong uptrend* / bull stack.
 - **Cloud / Ichimoku** – close vs the Ichimoku cloud (classic 9/26/52) and an overall signal from price vs cloud,
   Tenkan vs Kijun, Chikou vs price and the cloud colour ahead.
+- **Ichi setup** – status of the FXStreet five-rule Ichimoku swing strategy on the latest bar: *Sell/Buy trigger* = a valid
+  entry candle today; *setup* = every filter passes and it is waiting for a trigger at Span A; *bias* = the cloud points
+  that way but a filter (cloud thickness, lagging line) blocks it; *None* = no trade. Details are in the chart section.
 """
         )
 
@@ -634,16 +727,21 @@ def render_price_action(frames: dict, valid: list, benchmark: str, names: dict) 
     for line in ichimoku.describe(ichimoku.read(frames[sel])):
         st.markdown("- " + line)
 
-    o1, o2, o3, o4 = st.columns(4)
+    setup = render_ichimoku_setup(frames[sel], "pa", atr_n)
+
+    o1, o2, o3, o4, o5 = st.columns(5)
     show_dc_sma = o1.checkbox("DC + SMA", value=True, key="pa_dcsma",
                               help="Donchian channel plus the 5/10/20/50/200 SMAs")
     show_ich = o2.checkbox("Ichimoku cloud", value=False, key="pa_ich",
                            help="Cloud, Tenkan, Kijun and Chikou (cloud projected 26 bars ahead)")
-    show_brk = o3.checkbox("Mark Donchian breakouts", value=True, key="pa_brk")
-    show_chand = o4.checkbox("Show ATR chandelier stop", value=False, key="pa_chand")
+    show_trades = o3.checkbox("Ichimoku trades", value=True, key="pa_trades",
+                              help="Entry, stop and target of each setup from the five-rule strategy")
+    show_brk = o4.checkbox("Mark Donchian breakouts", value=True, key="pa_brk")
+    show_chand = o5.checkbox("Show ATR chandelier stop", value=False, key="pa_chand")
     show_fig(
         price_figure(d, sel, window, donch_n, sma_n, adx_min, adx_strong, chand_mult, show_brk, show_chand,
-                     extra_smas=(5, 10, 20, 50), show_dc_sma=show_dc_sma, show_ichimoku=show_ich)
+                     extra_smas=(5, 10, 20, 50), show_dc_sma=show_dc_sma, show_ichimoku=show_ich,
+                     ich_trades=setup["trades"] if (show_trades and setup) else None)
     )
     st.caption("Descriptive analytics on daily adjusted prices, not trading advice.")
 
@@ -796,7 +894,7 @@ def render_drilldown(
     cols = [
         "Name", "Mkt cap $B", "Wt %", "Quadrant", "RS-Ratio", "RS-Mom", "1M %", "3M %", "Rel 3M",
         "Trend", "MAs above", ">5", ">10", ">20", ">50", ">200", "Stack", "50/200", "vs 50d %", "vs 200d %",
-        "Cloud", "Ichimoku", "Breakout", "Donchian %", "ADX", "ADX read", "DI bias", "ATR %", "Vol regime", "Score",
+        "Cloud", "Ichimoku", "Ichi setup", "Breakout", "Donchian %", "ADX", "ADX read", "DI bias", "ATR %", "Vol regime", "Score",
     ]
     absent = [c for c in cols if c not in table.columns]
     if absent:
@@ -815,6 +913,7 @@ def render_drilldown(
         "Trend comes from how many of the 5/10/20/50/200 SMAs price is above (5 > 10 > 20 > 50 > 200 = bull stack). "
         "Score = -4…+4 from close vs 200 SMA, DI direction, Donchian midline and breakout. "
         "Cloud / Ichimoku = price vs the Ichimoku cloud and an overall signal (classic 9/26/52). "
+        "Ichi setup = status of the five-rule Ichimoku entry strategy (trigger / setup / bias / None). "
         "Weights are from the ETF's own holdings, where available."
     )
 
@@ -851,16 +950,21 @@ def render_drilldown(
     for line in ichimoku.describe(ichimoku.read(sframes[sel])):
         st.markdown("- " + line)
 
-    o1, o2, o3, o4 = st.columns(4)
+    setup = render_ichimoku_setup(sframes[sel], "dd", atr_n)
+
+    o1, o2, o3, o4, o5 = st.columns(5)
     show_dc_sma = o1.checkbox("DC + SMA", value=True, key="dd_dcsma",
                               help="Donchian channel plus the 5/10/20/50/200 SMAs")
     show_ich = o2.checkbox("Ichimoku cloud", value=False, key="dd_ich",
                            help="Cloud, Tenkan, Kijun and Chikou (cloud projected 26 bars ahead)")
-    show_brk = o3.checkbox("Mark Donchian breakouts", value=True, key="dd_brk")
-    show_chand = o4.checkbox("Show ATR chandelier stop", value=False, key="dd_chand")
+    show_trades = o3.checkbox("Ichimoku trades", value=True, key="dd_trades",
+                              help="Entry, stop and target of each setup from the five-rule strategy")
+    show_brk = o4.checkbox("Mark Donchian breakouts", value=True, key="dd_brk")
+    show_chand = o5.checkbox("Show ATR chandelier stop", value=False, key="dd_chand")
     show_fig(
         price_figure(d, sel, window, donch_n, 200, adx_min, 25.0, 3.0, show_brk, show_chand,
-                     extra_smas=(5, 10, 20, 50), show_dc_sma=show_dc_sma, show_ichimoku=show_ich)
+                     extra_smas=(5, 10, 20, 50), show_dc_sma=show_dc_sma, show_ichimoku=show_ich,
+                     ich_trades=setup["trades"] if (show_trades and setup) else None)
     )
     st.caption("Descriptive analytics on daily adjusted prices, not trading advice.")
 
@@ -872,7 +976,7 @@ def check_module_versions() -> None:
     """Stop with a readable message if a helper module is older than app.py."""
     required = {
         "stocks.py": (stocks, ("describe_dc_sma", "stock_snapshot", "with_smas", "stock_table", "select_top")),
-        "ichimoku.py": (ichimoku, ("compute", "read", "describe")),
+        "ichimoku.py": (ichimoku, ("compute", "read", "describe", "analyze", "describe_setup")),
         "indicators.py": (ind, ("add_indicators", "latest_snapshot", "rrg", "describe_latest")),
         "chat.py": (chat, ("render_chat", "build_context")),
     }

@@ -23,7 +23,7 @@ MAX_TOKENS = 4096
 
 SYSTEM_PROMPT = """You are a markets analyst embedded in a sector-rotation screener used by an active options and equity trader.
 
-You are given the screener's current data: a rotation table (returns, relative strength vs the benchmark, composite rank, RRG-style quadrant, position vs 50d/200d SMA) and a daily price-action scan (Donchian channel position and breakouts, 200d SMA distance, ADX with +DI/-DI, ATR and volatility regime, a regime label and a -4..+4 trend score, the 5/10/20/50/200 SMA trend, and the Ichimoku cloud position and signal).
+You are given the screener's current data: a rotation table (returns, relative strength vs the benchmark, composite rank, RRG-style quadrant, position vs 50d/200d SMA) and a daily price-action scan (Donchian channel position and breakouts, 200d SMA distance, ADX with +DI/-DI, ATR and volatility regime, a regime label and a -4..+4 trend score, the 5/10/20/50/200 SMA trend, the Ichimoku cloud position and signal, and an "Ichi setup" status from the FXStreet five-rule Ichimoku swing strategy: Sell/Buy trigger = entry candle today, setup = waiting for a trigger at Span A, bias = cloud direction only, None = no trade).
 
 The data may also include a SECTOR DRILL-DOWN table: the top stocks inside one sector ETF, each with an RRG-style quadrant (vs the sector ETF or the benchmark, as stated), the 5/10/20/50/200 SMA state, Ichimoku cloud position and signal, Donchian, ADX and ATR. Use it for stock-level questions inside that sector.
 
@@ -90,7 +90,7 @@ def build_context(
             "ATR %", "ATR pctile", "Vol regime",
         ]
         pa = pa[[k for k in keep if k in pa.columns]].round(1)
-        for col, src in (("MA trend", "Trend"), ("MAs above", "MAs above"), ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku")):
+        for col, src in (("MA trend", "Trend"), ("MAs above", "MAs above"), ("Cloud", "Cloud"), ("Ichimoku", "Ichimoku"), ("Ichi setup", "Ichi setup")):
             vals = []
             for t in pa.index:
                 try:

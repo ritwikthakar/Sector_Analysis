@@ -149,6 +149,7 @@ def stock_snapshot(
         count_txt = f"{count}/5"
     tick = {True: "✔", False: "✘"}
     ich = ichimoku.read(df)
+    setup = ichimoku.analyze(df, atr_n=atr_n)
     row = {
         "Trend": trend,
         "MAs above": count_txt,
@@ -157,6 +158,7 @@ def stock_snapshot(
         "50/200": cross,
         "Cloud": ich["pos"].capitalize() if ich else "n/a",
         "Ichimoku": ich["label"] if ich else "n/a",
+        "Ichi setup": setup["label"] if setup else "n/a",
         "vs 50d %": (c / smas[50] - 1) * 100 if pd.notna(smas[50]) else np.nan,
         "vs 200d %": (c / smas[200] - 1) * 100 if pd.notna(smas[200]) else np.nan,
         "Donchian %": snap["Donchian %"],
