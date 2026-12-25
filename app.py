@@ -158,10 +158,31 @@ def drop_unfinished_bar(frames: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Figures: rotation tab
 # ---------------------------------------------------------------------------
-def rrg_figure(ratio: pd.DataFrame, mom: pd.DataFrame, tickers: list, tail_len: int, tail_step: int) -> go.Figure:
-    n = len(ratio)
-    idx = [n - 1 - k * tail_step for k in range(tail_len + 1)]
-    idx = [i for i in idx if i >= 0][::-1]
+def rrg_figure(
+    ratio: pd.DataFrame,
+    mom: pd.DataFrame,
+    tickers: list,
+    tail_len: int,
+    tail_step: int,
+    date_range: tuple | None = None,
+    color_order: list | None = None,
+) -> go.Figure:
+    """RRG-style scatter with tails.
+
+    Without `date_range` the tail is the last `tail_len` points, `tail_step` days apart.
+    With `date_range` (start, end) the tail covers that window, sampled every `tail_step`
+    days back from `end`; the first day of the window is always included.
+    """
+    if date_range is None:
+        n = len(ratio)
+        idx = [n - 1 - k * tail_step for k in range(tail_len + 1)]
+        idx = [i for i in idx if i >= 0][::-1]
+    else:
+        first = int(ratio.index.searchsorted(date_range[0]))
+        last = int(ratio.index.searchsorted(date_range[1], side="right")) - 1
+        idx = list(range(last, first - 1, -tail_step))[::-1]
+        if idx and idx[0] != first:
+            idx.insert(0, first)
     xs = ratio.iloc[idx][tickers]
     ys = mom.iloc[idx][tickers]
 
@@ -188,6 +209,7 @@ def rrg_figure(ratio: pd.DataFrame, mom: pd.DataFrame, tickers: list, tail_len: 
         fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, fillcolor=QUAD_FILL[name], line_width=0, layer="below")
 
     colors = px.colors.qualitative.Alphabet
+    order = list(color_order or tickers)
     for i, t in enumerate(tickers):
         x = xs[t].values
         y = ys[t].values
@@ -195,11 +217,13 @@ def rrg_figure(ratio: pd.DataFrame, mom: pd.DataFrame, tickers: list, tail_len: 
         if not ok.any():
             continue
         x, y = x[ok], y[ok]
-        col = colors[i % len(colors)]
+        dates = xs.index[ok].strftime("%Y-%m-%d")
+        col = colors[(order.index(t) if t in order else i) % len(colors)]
         fig.add_trace(
             go.Scatter(
                 x=x,
                 y=y,
+                customdata=dates,
                 mode="lines+markers+text",
                 text=[""] * (len(x) - 1) + [t],
                 textposition="top center",
@@ -207,7 +231,7 @@ def rrg_figure(ratio: pd.DataFrame, mom: pd.DataFrame, tickers: list, tail_len: 
                 line=dict(width=1.5, color=col),
                 name=t,
                 showlegend=False,
-                hovertemplate=f"{t}<br>RS-Ratio %{{x:.2f}}<br>RS-Momentum %{{y:.2f}}<extra></extra>",
+                hovertemplate=f"{t} · %{{customdata}}<br>RS-Ratio %{{x:.2f}}<br>RS-Momentum %{{y:.2f}}<extra></extra>",
             )
         )
 
@@ -475,10 +499,75 @@ def price_figure(
     return fig
 
 
+ALL_TICKERS = "All sectors"
+
+
+def _sync_all_option(key: str) -> None:
+    """Keep "All sectors" and individual picks mutually exclusive: the latest pick wins."""
+    picked = st.session_state[key]
+    if len(picked) > 1 and ALL_TICKERS in picked:
+        st.session_state[key] = (
+            [ALL_TICKERS] if picked[-1] == ALL_TICKERS else [t for t in picked if t != ALL_TICKERS]
+        )
+
+
+def render_rrg_chart(rrg_close: pd.DataFrame, benchmark: str, valid: list, names: dict, rrg_params: tuple) -> None:
+    """Rotation chart with a ticker filter and a date range over the last 24 months."""
+    smooth, ratio_win, mom_win, tail_len, tail_step = rrg_params
+    ratio, mom = ind.rrg(rrg_close[valid], rrg_close[benchmark], smooth, ratio_win, mom_win)
+
+    key = "rrg_pick_" + "_".join(valid)
+    st.session_state.setdefault(key, [ALL_TICKERS])
+    picked = st.multiselect(
+        "Sectors on chart",
+        [ALL_TICKERS] + valid,
+        key=key,
+        format_func=lambda t: t if t == ALL_TICKERS else f"{t} · {names.get(t, t)}",
+        on_change=_sync_all_option,
+        args=(key,),
+    )
+    shown = valid if ALL_TICKERS in picked else [t for t in valid if t in picked]
+
+    usable = ratio.index[ratio.notna().any(axis=1) & mom.notna().any(axis=1)]
+    if usable.empty:
+        st.info("Not enough history for the rotation chart with these RRG settings.")
+        return
+    end = usable[-1]
+    window = usable[usable >= end - pd.DateOffset(months=24)]
+    default_start = window[max(len(window) - 1 - tail_len * tail_step, 0)]
+    start_d, end_d = st.select_slider(
+        "Date range (last 24 months)",
+        options=list(window.date),
+        value=(default_start.date(), end.date()),
+        format_func=lambda d: d.strftime("%d %b %Y"),
+        # a new default (new bar or changed tail settings) resets the slider
+        key=f"rrg_range_{default_start.date()}_{end.date()}",
+    )
+
+    if not shown:
+        st.info("Pick at least one sector to draw the chart.")
+        return
+    show_fig(
+        rrg_figure(
+            ratio, mom, shown, tail_len, tail_step,
+            date_range=(pd.Timestamp(start_d), pd.Timestamp(end_d)),
+            color_order=valid,
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tab 1: rotation screener
 # ---------------------------------------------------------------------------
-def render_rotation(close: pd.DataFrame, benchmark: str, valid: list, names: dict, pairs: dict, rrg_params: tuple) -> None:
+def render_rotation(
+    close: pd.DataFrame,
+    benchmark: str,
+    valid: list,
+    names: dict,
+    pairs: dict,
+    rrg_params: tuple,
+    rrg_close: pd.DataFrame,
+) -> None:
     smooth, ratio_win, mom_win, tail_len, tail_step = rrg_params
     c = close[valid]
     bench = close[benchmark]
@@ -529,7 +618,7 @@ def render_rotation(close: pd.DataFrame, benchmark: str, valid: list, names: dic
 
     left, right = st.columns([1.2, 1])
     with left:
-        show_fig(rrg_figure(ratio, mom, valid, tail_len, tail_step))
+        render_rrg_chart(rrg_close, benchmark, valid, names, rrg_params)
         st.caption(
             "RS-Ratio = smoothed relative strength vs its own average (above 100 = outperforming trend). "
             "RS-Momentum = change in RS-Ratio. Clockwise drift Improving → Leading → Weakening → Lagging is the "
@@ -1055,7 +1144,15 @@ def main() -> None:
     rrg_params = (smooth, ratio_win, mom_win, tail_len, tail_step)
     tab_rot, tab_pa, tab_dd = st.tabs(["Rotation screener", "Price action (daily)", "Sector drill-down"])
     with tab_rot:
-        render_rotation(close, benchmark, valid, names, pairs, rrg_params)
+        # The chart's 24-month window needs warm-up bars, so it never uses less than 3 years
+        rrg_close = close
+        if years < 3:
+            long_frames = load_prices(tuple(needed), 3)
+            if drop_today:
+                long_frames = drop_unfinished_bar(long_frames)
+            if benchmark in long_frames and all(t in long_frames for t in valid):
+                rrg_close = pd.DataFrame({t: f["Close"] for t, f in long_frames.items()}).sort_index().ffill()
+        render_rotation(close, benchmark, valid, names, pairs, rrg_params, rrg_close)
     with tab_pa:
         render_price_action(frames, valid, benchmark, names)
     with tab_dd:
