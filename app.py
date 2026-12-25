@@ -499,34 +499,38 @@ def price_figure(
     return fig
 
 
-ALL_TICKERS = "All sectors"
-
-
-def _sync_all_option(key: str) -> None:
-    """Keep "All sectors" and individual picks mutually exclusive: the latest pick wins."""
+def _sync_all_option(key: str, all_label: str) -> None:
+    """Keep the "All ..." and individual picks mutually exclusive: the latest pick wins."""
     picked = st.session_state[key]
-    if len(picked) > 1 and ALL_TICKERS in picked:
-        st.session_state[key] = (
-            [ALL_TICKERS] if picked[-1] == ALL_TICKERS else [t for t in picked if t != ALL_TICKERS]
-        )
+    if len(picked) > 1 and all_label in picked:
+        st.session_state[key] = [all_label] if picked[-1] == all_label else [t for t in picked if t != all_label]
 
 
-def render_rrg_chart(rrg_close: pd.DataFrame, benchmark: str, valid: list, names: dict, rrg_params: tuple) -> None:
+def render_rrg_chart(
+    prices: pd.DataFrame,
+    ref: pd.Series,
+    tickers: list,
+    names: dict,
+    rrg_params: tuple,
+    noun: str = "sectors",
+    key_prefix: str = "rrg",
+) -> None:
     """Rotation chart with a ticker filter and a date range over the last 24 months."""
     smooth, ratio_win, mom_win, tail_len, tail_step = rrg_params
-    ratio, mom = ind.rrg(rrg_close[valid], rrg_close[benchmark], smooth, ratio_win, mom_win)
+    ratio, mom = ind.rrg(prices[tickers], ref, smooth, ratio_win, mom_win)
 
-    key = "rrg_pick_" + "_".join(valid)
-    st.session_state.setdefault(key, [ALL_TICKERS])
+    all_label = f"All {noun}"
+    key = f"{key_prefix}_pick_" + "_".join(sorted(tickers))
+    st.session_state.setdefault(key, [all_label])
     picked = st.multiselect(
-        "Sectors on chart",
-        [ALL_TICKERS] + valid,
+        f"{noun.capitalize()} on chart",
+        [all_label] + tickers,
         key=key,
-        format_func=lambda t: t if t == ALL_TICKERS else f"{t} · {names.get(t, t)}",
+        format_func=lambda t: t if t == all_label or names.get(t, t) == t else f"{t} · {names[t]}",
         on_change=_sync_all_option,
-        args=(key,),
+        args=(key, all_label),
     )
-    shown = valid if ALL_TICKERS in picked else [t for t in valid if t in picked]
+    shown = tickers if all_label in picked else [t for t in tickers if t in picked]
 
     usable = ratio.index[ratio.notna().any(axis=1) & mom.notna().any(axis=1)]
     if usable.empty:
@@ -541,17 +545,17 @@ def render_rrg_chart(rrg_close: pd.DataFrame, benchmark: str, valid: list, names
         value=(default_start.date(), end.date()),
         format_func=lambda d: d.strftime("%d %b %Y"),
         # a new default (new bar or changed tail settings) resets the slider
-        key=f"rrg_range_{default_start.date()}_{end.date()}",
+        key=f"{key_prefix}_range_{default_start.date()}_{end.date()}",
     )
 
     if not shown:
-        st.info("Pick at least one sector to draw the chart.")
+        st.info("Pick at least one ticker to draw the chart.")
         return
     show_fig(
         rrg_figure(
             ratio, mom, shown, tail_len, tail_step,
             date_range=(pd.Timestamp(start_d), pd.Timestamp(end_d)),
-            color_order=valid,
+            color_order=tickers,
         )
     )
 
@@ -618,7 +622,7 @@ def render_rotation(
 
     left, right = st.columns([1.2, 1])
     with left:
-        render_rrg_chart(rrg_close, benchmark, valid, names, rrg_params)
+        render_rrg_chart(rrg_close, rrg_close[benchmark], valid, names, rrg_params)
         st.caption(
             "RS-Ratio = smoothed relative strength vs its own average (above 100 = outperforming trend). "
             "RS-Momentum = change in RS-Ratio. Clockwise drift Improving → Leading → Weakening → Lagging is the "
@@ -1017,7 +1021,17 @@ def render_drilldown(
     # --- rotation chart ---------------------------------------------------------------
     left, right = st.columns([1.2, 1])
     with left:
-        show_fig(rrg_figure(ratio, mom, list(table.index), tail_len, tail_step))
+        # The chart's 24-month window needs warm-up bars, so it never uses less than 3 years
+        chart_close, chart_ref = sclose, ref
+        if years < 3:
+            long_frames = load_prices(tuple(sorted(set(top) | {ref_ticker})), 3)
+            if drop_today:
+                long_frames = drop_unfinished_bar(long_frames)
+            if ref_ticker in long_frames and all(t in long_frames for t in top):
+                chart_close = pd.DataFrame({t: long_frames[t]["Close"] for t in top}).sort_index().ffill()
+                chart_ref = long_frames[ref_ticker]["Close"].reindex(chart_close.index).ffill()
+        stock_names = {t: meta.get(t, {}).get("name") or t for t in top}
+        render_rrg_chart(chart_close, chart_ref, list(table.index), stock_names, rrg_params, "stocks", "dd_rrg")
     with right:
         q_order = ["Leading", "Improving", "Weakening", "Lagging"]
         for q in q_order:
